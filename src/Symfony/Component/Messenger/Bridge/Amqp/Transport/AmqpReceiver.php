@@ -16,6 +16,7 @@ use Symfony\Component\Messenger\Exception\LogicException;
 use Symfony\Component\Messenger\Exception\MessageDecodingFailedException;
 use Symfony\Component\Messenger\Exception\TransportException;
 use Symfony\Component\Messenger\Stamp\TransportMessageIdStamp;
+use Symfony\Component\Messenger\Transport\Receiver\ListableReceiverInterface;
 use Symfony\Component\Messenger\Transport\Receiver\MessageCountAwareInterface;
 use Symfony\Component\Messenger\Transport\Receiver\QueueReceiverInterface;
 use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
@@ -26,7 +27,7 @@ use Symfony\Component\Messenger\Transport\Serialization\SerializerInterface;
  *
  * @author Samuel Roze <samuel.roze@gmail.com>
  */
-class AmqpReceiver implements QueueReceiverInterface, MessageCountAwareInterface
+class AmqpReceiver implements ListableReceiverInterface, QueueReceiverInterface, MessageCountAwareInterface
 {
     private SerializerInterface $serializer;
 
@@ -71,13 +72,8 @@ class AmqpReceiver implements QueueReceiverInterface, MessageCountAwareInterface
             return;
         }
 
-        $body = $amqpEnvelope->getBody();
-
         try {
-            $envelope = $this->serializer->decode([
-                'body' => false === $body ? '' : $body, // workaround https://github.com/pdezwart/php-amqp/issues/351
-                'headers' => $amqpEnvelope->getHeaders(),
-            ]);
+            $envelope = $this->decodeAmqpEnvelope($amqpEnvelope, $queueName);
         } catch (MessageDecodingFailedException $exception) {
             // invalid message of some type
             $this->rejectAmqpEnvelope($amqpEnvelope, $queueName);
@@ -85,13 +81,25 @@ class AmqpReceiver implements QueueReceiverInterface, MessageCountAwareInterface
             throw $exception;
         }
 
+        yield $envelope;
+    }
+
+    private function decodeAmqpEnvelope(\AMQPEnvelope $amqpEnvelope, string $queueName): Envelope
+    {
+        $body = $amqpEnvelope->getBody();
+
+        $envelope = $this->serializer->decode([
+            'body' => false === $body ? '' : $body, // workaround https://github.com/pdezwart/php-amqp/issues/351
+            'headers' => $amqpEnvelope->getHeaders(),
+        ]);
+
         if (null !== $amqpEnvelope->getMessageId()) {
             $envelope = $envelope
                 ->withoutAll(TransportMessageIdStamp::class)
                 ->with(new TransportMessageIdStamp($amqpEnvelope->getMessageId()));
         }
 
-        yield $envelope->with(new AmqpReceivedStamp($amqpEnvelope, $queueName));
+        return $envelope->with(new AmqpReceivedStamp($amqpEnvelope, $queueName));
     }
 
     public function ack(Envelope $envelope): void
@@ -131,6 +139,135 @@ class AmqpReceiver implements QueueReceiverInterface, MessageCountAwareInterface
         } catch (\AMQPException $exception) {
             throw new TransportException($exception->getMessage(), 0, $exception);
         }
+    }
+
+    /**
+     * Lists messages currently in the configured AMQP queues.
+     *
+     * Because AMQP does not natively support browsing a queue without
+     * consuming messages, this implementation pulls each message via
+     * "basic.get" and leaves it unacknowledged. The yielded envelopes carry an
+     * {@see AmqpReceivedStamp} whose delivery tag is still valid, so the
+     * caller can subsequently call {@see ack()} or {@see reject()} on them
+     * (this is what {@see \Symfony\Component\Messenger\Command\FailedMessagesRemoveCommand}
+     * and {@see \Symfony\Component\Messenger\Command\FailedMessagesRetryCommand} rely on).
+     *
+     * Any messages that remain unacknowledged when the AMQP connection closes
+     * are automatically requeued by the broker, so listing without acting on
+     * the messages is non-destructive.
+     *
+     * Note: while the listing is in progress the consumed messages are
+     * temporarily invisible to other consumers (they are in the
+     * "unacknowledged" state) and the queue's approximate message count will
+     * appear to drop. They become available again once this receiver closes
+     * its channel/connection.
+     */
+    public function all(?int $limit = null): iterable
+    {
+        $count = 0;
+
+        foreach ($this->connection->getQueueNames() as $queueName) {
+            while (null === $limit || $count < $limit) {
+                try {
+                    $amqpEnvelope = $this->connection->get($queueName);
+                } catch (\AMQPException $exception) {
+                    throw new TransportException($exception->getMessage(), 0, $exception);
+                }
+
+                if (null === $amqpEnvelope) {
+                    break;
+                }
+
+                try {
+                    $envelope = $this->decodeAmqpEnvelope($amqpEnvelope, $queueName);
+                } catch (MessageDecodingFailedException $exception) {
+                    // The message cannot be decoded; reject it without requeue
+                    // to mirror the behavior of get().
+                    $this->rejectAmqpEnvelope($amqpEnvelope, $queueName);
+
+                    throw $exception;
+                }
+
+                ++$count;
+                yield $envelope;
+            }
+        }
+    }
+
+    /**
+     * Looks up a message by its AMQP message_id across the configured queues.
+     *
+     * The matched message is left unacknowledged, so the caller can act on it
+     * with {@see ack()} or {@see reject()}. Non-matching messages encountered
+     * during the search are requeued via "basic.nack" with the requeue flag,
+     * so the queue contents are preserved.
+     *
+     * Only messages whose producer set an AMQP message_id can be found by id;
+     * messages without a message_id will not match.
+     */
+    public function find(mixed $id): ?Envelope
+    {
+        if (null === $id) {
+            return null;
+        }
+
+        $id = (string) $id;
+
+        foreach ($this->connection->getQueueNames() as $queueName) {
+            try {
+                $queueSize = $this->connection->countMessagesInQueue($queueName);
+            } catch (\AMQPException $exception) {
+                throw new TransportException($exception->getMessage(), 0, $exception);
+            }
+
+            $seen = [];
+            for ($i = 0; $i < $queueSize; ++$i) {
+                try {
+                    $amqpEnvelope = $this->connection->get($queueName);
+                } catch (\AMQPException $exception) {
+                    throw new TransportException($exception->getMessage(), 0, $exception);
+                }
+
+                if (null === $amqpEnvelope) {
+                    break;
+                }
+
+                if ($id === $amqpEnvelope->getMessageId()) {
+                    return $this->decodeAmqpEnvelope($amqpEnvelope, $queueName);
+                }
+
+                $key = $this->getEnvelopeIdentity($amqpEnvelope);
+                $this->requeueAmqpEnvelope($amqpEnvelope, $queueName);
+
+                if (isset($seen[$key])) {
+                    // we've cycled through the queue without a match — move on to the next queue
+                    break;
+                }
+                $seen[$key] = true;
+            }
+        }
+
+        return null;
+    }
+
+    private function requeueAmqpEnvelope(\AMQPEnvelope $amqpEnvelope, string $queueName): void
+    {
+        try {
+            $this->connection->nack($amqpEnvelope, $queueName, \AMQP_REQUEUE);
+        } catch (\AMQPException $exception) {
+            throw new TransportException($exception->getMessage(), 0, $exception);
+        }
+    }
+
+    private function getEnvelopeIdentity(\AMQPEnvelope $amqpEnvelope): string
+    {
+        if (null !== $messageId = $amqpEnvelope->getMessageId()) {
+            return 'id:'.$messageId;
+        }
+
+        $body = $amqpEnvelope->getBody();
+
+        return 'hash:'.hash('xxh128', (false === $body ? '' : $body).'|'.serialize($amqpEnvelope->getHeaders()));
     }
 
     private function rejectAmqpEnvelope(\AMQPEnvelope $amqpEnvelope, string $queueName): void

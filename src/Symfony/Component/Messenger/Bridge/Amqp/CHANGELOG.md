@@ -1,6 +1,16 @@
 CHANGELOG
 =========
 
+7.4
+---
+
+ * `AmqpReceiver` and `AmqpTransport` now implement `ListableReceiverInterface`,
+   enabling `messenger:failed:show` (and other listable-receiver consumers) to
+   be used with AMQP-based failure transports. Listing reads messages with
+   `basic.get` and leaves them unacked so the caller can subsequently ack or
+   reject them; `find($id)` matches the AMQP `message_id` and requeues the
+   non-matching messages it encounters.
+
 7.3
 ---
 

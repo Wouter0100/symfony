@@ -17,6 +17,7 @@ use Symfony\Component\Messenger\Bridge\Amqp\Tests\Fixtures\DummyMessage;
 use Symfony\Component\Messenger\Bridge\Amqp\Transport\AmqpTransport;
 use Symfony\Component\Messenger\Bridge\Amqp\Transport\Connection;
 use Symfony\Component\Messenger\Envelope;
+use Symfony\Component\Messenger\Transport\Receiver\ListableReceiverInterface;
 use Symfony\Component\Messenger\Transport\Serialization\SerializerInterface;
 use Symfony\Component\Messenger\Transport\TransportInterface;
 
@@ -28,6 +29,37 @@ class AmqpTransportTest extends TestCase
         $transport = $this->getTransport();
 
         $this->assertInstanceOf(TransportInterface::class, $transport);
+    }
+
+    public function testItIsAListableReceiver()
+    {
+        $transport = $this->getTransport();
+
+        $this->assertInstanceOf(ListableReceiverInterface::class, $transport);
+    }
+
+    public function testAllDelegatesToTheReceiver()
+    {
+        $connection = $this->createMock(Connection::class);
+        $connection->method('getQueueNames')->willReturn(['queueName']);
+        // get() returning null on first call exhausts the queue, so all() yields nothing
+        // but still proves the call was forwarded to the inner receiver.
+        $connection->expects($this->once())->method('get')->with('queueName')->willReturn(null);
+
+        $transport = $this->getTransport(null, $connection);
+
+        $this->assertSame([], iterator_to_array($transport->all(), false));
+    }
+
+    public function testFindDelegatesToTheReceiver()
+    {
+        $connection = $this->createMock(Connection::class);
+        // No queues means find() returns null without ever touching the connection further.
+        $connection->method('getQueueNames')->willReturn([]);
+
+        $transport = $this->getTransport(null, $connection);
+
+        $this->assertNull($transport->find('any-id'));
     }
 
     public function testReceivesMessages()

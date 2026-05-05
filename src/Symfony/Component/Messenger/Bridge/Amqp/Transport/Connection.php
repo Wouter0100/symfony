@@ -320,7 +320,15 @@ class Connection
      */
     public function countMessagesInQueues(): int
     {
-        return array_sum(array_map(fn ($queueName) => $this->queue($queueName)->declareQueue(), $this->getQueueNames()));
+        return array_sum(array_map(fn ($queueName) => $this->countMessagesInQueue($queueName), $this->getQueueNames()));
+    }
+
+    /**
+     * Returns an approximate count of the messages in the given queue.
+     */
+    public function countMessagesInQueue(string $queueName): int
+    {
+        return $this->queue($queueName)->declareQueue();
     }
 
     /**
